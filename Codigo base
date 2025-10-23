@@ -1,0 +1,302 @@
+"""
+MVP Estructuras 2D (frames/vigas) – Paso a paso, con exportación a Excel (fórmulas)
+Autor: Tú (+ IA)
+Requisitos: python>=3.10, numpy, matplotlib, xlsxwriter
+
+Instalación rápida:
+  pip install numpy matplotlib XlsxWriter
+
+Ejecución:
+  python mvp_estructura.py
+
+Qué hace esta versión (MVP):
+- Modelo 2D con nodos (u, v, theta) y elementos tipo frame (E, A, I)
+- Ensamble de K global (matriz rala no requerida en MVP)
+- Aplicación de apoyos (restricciones) y cargas nodales
+- Resolución de desplazamientos y reacciones
+- Recuperación de esfuerzos de extremo de elemento (locales)
+- Gráfico: geometría + deformada escalada
+- Exportación a Excel: datos, K_ff, desplazamientos y reacciones
+  con fórmulas SUMPRODUCT para que puedas rastrear cálculos
+
+Limitaciones del MVP (para próximas iteraciones):
+- Solo cargas nodales (puntuales). Cargas distribuidas: TODO
+- Diagramas N/V/M a lo largo del elemento: TODO
+- Releases, combinaciones de carga, masa/modal: TODO
+- GUI (PySide6) y modo "anotar sobre imagen": TODO
+"""
+
+from __future__ import annotations
+from dataclasses import dataclass, field
+from typing import List, Tuple
+import numpy as np
+import math
+import matplotlib.pyplot as plt
+import xlsxwriter
+
+# -----------------------------
+# Datos base
+# -----------------------------
+
+@dataclass
+class Node:
+    x: float
+    y: float
+    # restricciones: True = DOF restringido
+    res: Tuple[bool, bool, bool] = (False, False, False)  # (ux, uy, rz)
+    # cargas nodales (Fx, Fy, Mz)
+    load: Tuple[float, float, float] = (0.0, 0.0, 0.0)
+
+    def dof_ids(self, idx: int) -> List[int]:
+        base = 3 * idx
+        return [base + 0, base + 1, base + 2]
+
+@dataclass
+class Frame2D:
+    ni: int  # índice nodo i
+    nj: int  # índice nodo j
+    E: float
+    A: float
+    I: float
+
+    def length(self, nodes: List[Node]) -> float:
+        xi, yi = nodes[self.ni].x, nodes[self.ni].y
+        xj, yj = nodes[self.nj].x, nodes[self.nj].y
+        return math.hypot(xj - xi, yj - yi)
+
+    def cs(self, nodes: List[Node]) -> Tuple[float, float]:
+        xi, yi = nodes[self.ni].x, nodes[self.ni].y
+        xj, yj = nodes[self.nj].x, nodes[self.nj].y
+        L = self.length(nodes)
+        c = (xj - xi) / L
+        s = (yj - yi) / L
+        return c, s
+
+    def k_local(self, nodes: List[Node]) -> np.ndarray:
+        L = self.length(nodes)
+        EA = self.E * self.A
+        EI = self.E * self.I
+        # Rigidez local 2D frame (6x6): axial + flexión
+        k = np.zeros((6, 6), dtype=float)
+        # Axial
+        k_ax = EA / L
+        k[0,0] += k_ax; k[0,3] += -k_ax
+        k[3,0] += -k_ax; k[3,3] += k_ax
+        # Flexión (v, theta)
+        k_f = EI / (L**3)
+        k_add = k_f * np.array([
+            [12,   6*L,   -12,   6*L],
+            [6*L, 4*L**2, -6*L, 2*L**2],
+            [-12, -6*L,   12,  -6*L],
+            [6*L, 2*L**2, -6*L, 4*L**2]
+        ])
+        idx = [1,2,4,5]  # v_i, th_i, v_j, th_j en posiciones locales 1,2,4,5
+        for a in range(4):
+            for b in range(4):
+                k[idx[a], idx[b]] += k_add[a, b]
+        return k
+
+    def T(self, nodes: List[Node]) -> np.ndarray:
+        c, s = self.cs(nodes)
+        T = np.zeros((6,6), dtype=float)
+        # bloque i (ux, uy, rz)
+        T[0,0] = c;  T[0,1] = s
+        T[1,0] = -s; T[1,1] = c
+        T[2,2] = 1.0
+        # bloque j
+        T[3,3] = c;  T[3,4] = s
+        T[4,3] = -s; T[4,4] = c
+        T[5,5] = 1.0
+        return T
+
+    def k_global(self, nodes: List[Node]) -> np.ndarray:
+        kL = self.k_local(nodes)
+        T = self.T(nodes)
+        return T.T @ kL @ T
+
+    def dof_map(self, nodes: List[Node]) -> List[int]:
+        di = nodes[self.ni].dof_ids(self.ni)
+        dj = nodes[self.nj].dof_ids(self.nj)
+        return di + dj
+
+# -----------------------------
+# Estructura / Solver
+# -----------------------------
+
+@dataclass
+class Structure2D:
+    nodes: List[Node] = field(default_factory=list)
+    elems: List[Frame2D] = field(default_factory=list)
+
+    def assemble_K(self) -> np.ndarray:
+        ndof = 3 * len(self.nodes)
+        K = np.zeros((ndof, ndof), dtype=float)
+        for e in self.elems:
+            ke = e.k_global(self.nodes)
+            dofs = e.dof_map(self.nodes)
+            for a, da in enumerate(dofs):
+                for b, db in enumerate(dofs):
+                    K[da, db] += ke[a, b]
+        return K
+
+    def assemble_R(self) -> np.ndarray:
+        ndof = 3 * len(self.nodes)
+        R = np.zeros(ndof, dtype=float)
+        for i, n in enumerate(self.nodes):
+            di = n.dof_ids(i)
+            R[di[0]] += n.load[0]
+            R[di[1]] += n.load[1]
+            R[di[2]] += n.load[2]
+        return R
+
+    def boundary_masks(self) -> Tuple[np.ndarray, np.ndarray]:
+        ndof = 3 * len(self.nodes)
+        free = np.ones(ndof, dtype=bool)
+        for i, n in enumerate(self.nodes):
+            di = n.dof_ids(i)
+            for k, fixed in enumerate(n.res):
+                if fixed:
+                    free[di[k]] = False
+        fixed = ~free
+        return free, fixed
+
+    def solve(self):
+        K = self.assemble_K()
+        R = self.assemble_R()
+        free, fixed = self.boundary_masks()
+        # Particionado
+        Kff = K[np.ix_(free, free)]
+        Rf  = R[free]
+        # Desplazamientos libres
+        df = np.linalg.solve(Kff, Rf)
+        # Reconstruye vector completo d
+        d = np.zeros_like(R)
+        d[free] = df
+        # Reacciones: R = K d -> R_fixed = K_fe d_f (ya que d_fixed = 0)
+        R_react = K[np.ix_(fixed, range(K.shape[0]))] @ d
+        return K, d, free, fixed, R_react
+
+    def element_end_forces_local(self, d: np.ndarray) -> List[np.ndarray]:
+        forces = []
+        for e in self.elems:
+            dofs = e.dof_map(self.nodes)
+            de = d[dofs]
+            T = e.T(self.nodes)
+            kL = e.k_local(self.nodes)
+            # deformaciones locales
+            deL = T @ de
+            fL = kL @ deL  # esfuerzos de extremo locales (N, V, M según GDL)
+            forces.append(fL)
+        return forces
+
+    def plot(self, d: np.ndarray, scale: float = 1.0):
+        # Dibuja geometría y deformada (aproximada lineal por nodos)
+        xs0, ys0 = [], []
+        xs1, ys1 = [], []
+        for e in self.elems:
+            ni, nj = e.ni, e.nj
+            xi, yi = self.nodes[ni].x, self.nodes[ni].y
+            xj, yj = self.nodes[nj].x, self.nodes[nj].y
+            xs0 += [xi, xj, None]
+            ys0 += [yi, yj, None]
+            di = self.nodes[ni].dof_ids(ni)
+            dj = self.nodes[nj].dof_ids(nj)
+            xs1 += [xi + scale * d[di[0]], xj + scale * d[dj[0]], None]
+            ys1 += [yi + scale * d[di[1]], yj + scale * d[dj[1]], None]
+        plt.figure()
+        plt.plot(xs0, ys0, linewidth=2)
+        plt.plot(xs1, ys1, linestyle='--')
+        plt.axis('equal')
+        plt.title('Modelo (línea sólida) y deformada (línea discontinua)')
+        plt.xlabel('X'); plt.ylabel('Y')
+        plt.grid(True)
+        plt.show()
+
+    def export_excel(self, K: np.ndarray, d: np.ndarray, free: np.ndarray, fixed: np.ndarray, R_react: np.ndarray, path: str = 'resultado_estructura.xlsx'):
+        wb = xlsxwriter.Workbook(path)
+        ws = wb.add_worksheet('Resumen')
+        fmt = wb.add_format({'bold': True})
+        ws.write('A1', 'Resumen del análisis', fmt)
+        ws.write('A3', 'N° nodos'); ws.write('B3', len(self.nodes))
+        ws.write('A4', 'N° elementos'); ws.write('B4', len(self.elems))
+
+        # Hojas con matrices y vectores
+        wK = wb.add_worksheet('K_global')
+        for i in range(K.shape[0]):
+            for j in range(K.shape[1]):
+                wK.write(i, j, K[i, j])
+
+        wd = wb.add_worksheet('d (desplazamientos)')
+        for i in range(len(d)):
+            wd.write(i, 0, d[i])
+        wd.write(0, 2, 'Nota: Orden DOF = [ux0, uy0, rz0, ux1, ...]')
+
+        # Reacciones (en orden de DOF fijos)
+        wR = wb.add_worksheet('Reacciones')
+        wR.write(0, 0, 'DOF fijo', fmt)
+        wR.write(0, 1, 'Reacción calculada')
+        # También calculamos con fórmula SUMPRODUCT sobre K*d para mostrar trazabilidad
+        # Copiamos d en esta hoja para referencia
+        for i in range(len(d)):
+            wR.write(i+2, 4, d[i])  # columna E desde fila 3 => E3 en Excel
+        for idx, dof in enumerate(np.where(fixed)[0], start=1):
+            wR.write(idx, 0, int(dof))
+            # Escribir valor numérico directo (desde solver)
+            wR.write(idx, 1, R_react[idx-1])
+            # Fórmula: SUMPRODUCT(fila dof de K, vector d)
+            row = dof + 1  # Excel 1-based
+            # Rangos: K_global!A{row}:A{row+0}… hasta columnas = K.shape[1]
+            col_last = K.shape[1]
+            formula = f"=SUMPRODUCT(K_global!A{row}:" \
+                      f"{xlsxwriter.utility.xl_col_to_name(col_last-1)}{row}," \
+                      f"Reacciones!E3:E{len(d)+2})"
+            wR.write_formula(idx, 2, formula)  # Columna C
+        wR.write(0, 2, 'Reacción por fórmula', fmt)
+
+        wb.close()
+        print(f"Excel exportado a: {path}")
+
+
+# -----------------------------
+# Ejemplo mínimo (puedes modificarlo)
+# -----------------------------
+
+def ejemplo_portico_simple() -> Structure2D:
+    # Un pórtico simple: dos columnas y una viga (3 nodos, 2 elementos para MVP)
+    # Geometría en metros, E en Pa, A en m^2, I en m^4
+    E = 210e9
+    A = 0.02
+    I = 8e-5
+
+    nodes = [
+        Node(0.0, 0.0, res=(True, True, True)),   # Nodo 0: empotramiento
+        Node(4.0, 0.0, res=(True, True, True)),   # Nodo 1: empotramiento (apoyo derecho)
+        Node(2.0, 3.0, res=(False, False, False), load=(0.0, -20e3, 0.0)),  # Nodo 2: carga vertical 20 kN
+    ]
+    elems = [
+        Frame2D(0, 2, E, A, I),
+        Frame2D(1, 2, E, A, I),
+    ]
+    return Structure2D(nodes, elems)
+
+
+def main():
+    s = ejemplo_portico_simple()
+    K, d, free, fixed, R_react = s.solve()
+    print("Desplazamientos (d):\n", d)
+    print("Reacciones en DOF fijos (ordenados):\n", R_react)
+
+    # Esfuerzos locales de extremos por elemento
+    fL = s.element_end_forces_local(d)
+    for i, f in enumerate(fL):
+        print(f"Elemento {i} f_local =", f)
+
+    # Gráfico (ajusta 'scale' si la deformada se ve muy pequeña/grande)
+    s.plot(d, scale=100)
+
+    # Exportar a Excel
+    s.export_excel(K, d, free, fixed, R_react, path='resultado_estructura.xlsx')
+
+
+if __name__ == '__main__':
+    main()
