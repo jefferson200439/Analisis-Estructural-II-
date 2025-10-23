@@ -1,6 +1,4 @@
-from __future__ import annotations
-from dataclasses import dataclass, field
-from typing import List, Tuple, Dict
+from typing import List, Tuple, Dict, Optional
 import math
 
 
@@ -89,25 +87,35 @@ def assemble_vector(size: int, values: Dict[int, float]) -> List[float]:
     return vec
 
 
-@dataclass
 class Node:
-    x: float
-    y: float
-    res: Tuple[bool, bool, bool] = (False, False, False)
-    load: Tuple[float, float, float] = (0.0, 0.0, 0.0)
+    __slots__ = ("x", "y", "res", "load")
+
+    def __init__(
+        self,
+        x: float,
+        y: float,
+        res: Optional[Tuple[bool, bool, bool]] = None,
+        load: Optional[Tuple[float, float, float]] = None,
+    ) -> None:
+        self.x = x
+        self.y = y
+        self.res = res if res is not None else (False, False, False)
+        self.load = load if load is not None else (0.0, 0.0, 0.0)
 
     def dof_ids(self, idx: int) -> List[int]:
         base = 3 * idx
         return [base + 0, base + 1, base + 2]
 
 
-@dataclass
 class Frame2D:
-    ni: int
-    nj: int
-    E: float
-    A: float
-    I: float
+    __slots__ = ("ni", "nj", "E", "A", "I")
+
+    def __init__(self, ni: int, nj: int, E: float, A: float, I: float) -> None:
+        self.ni = ni
+        self.nj = nj
+        self.E = E
+        self.A = A
+        self.I = I
 
     def length(self, nodes: List[Node]) -> float:
         xi, yi = nodes[self.ni].x, nodes[self.ni].y
@@ -172,10 +180,16 @@ class Frame2D:
         return di + dj
 
 
-@dataclass
 class Structure2D:
-    nodes: List[Node] = field(default_factory=list)
-    elems: List[Frame2D] = field(default_factory=list)
+    __slots__ = ("nodes", "elems")
+
+    def __init__(
+        self,
+        nodes: Optional[List[Node]] = None,
+        elems: Optional[List[Frame2D]] = None,
+    ) -> None:
+        self.nodes = list(nodes) if nodes is not None else []
+        self.elems = list(elems) if elems is not None else []
 
     def assemble_K(self) -> List[List[float]]:
         ndof = 3 * len(self.nodes)
